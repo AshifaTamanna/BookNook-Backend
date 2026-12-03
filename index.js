@@ -93,12 +93,12 @@ async function uploadBookImage(imageData, imageType) {
     !/^[A-Za-z0-9+/]+={0,2}$/.test(imageData) ||
     !["image/jpeg", "image/png", "image/webp"].includes(imageType)
   ) {
-    throw httpError(400, "Choose a valid PNG, JPG, or WebP cover image.");
+    throw httpError(400, "Choose a valid PNG, JPG, or WebP image.");
   }
 
   const imageSize = Buffer.byteLength(imageData, "base64");
   if (imageSize === 0 || imageSize > maxImageBytes) {
-    throw httpError(400, "Cover images must be 5 MB or smaller.");
+    throw httpError(400, "Images must be 5 MB or smaller.");
   }
 
   const body = new FormData();
@@ -152,7 +152,31 @@ app.get("/books/:id", requireAuth, async (request, response, next) => {
     if (!book) {
       return response.status(404).json({ message: "Book not found." });
     }
+
+    const ownerEmail = book.addedBy?.email;
+    if (typeof ownerEmail === "string") {
+      const owner = await database.collection("user").findOne(
+        { email: ownerEmail },
+        { projection: { name: 1 } },
+      );
+      if (typeof owner?.name === "string") {
+        book.addedBy = { ...book.addedBy, name: owner.name };
+      }
+    }
+
     return response.json(serializeBook(book));
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/profile/image", requireAuth, async (request, response, next) => {
+  try {
+    const image = await uploadBookImage(
+      request.body?.imageData,
+      request.body?.imageType,
+    );
+    return response.json({ image });
   } catch (error) {
     return next(error);
   }
@@ -235,6 +259,15 @@ app.post("/borrows", requireAuth, async (request, response, next) => {
     const book = await database.collection("books").findOne({ _id: bookId });
     if (!book) {
       return response.status(404).json({ message: "Book not found." });
+    }
+    const ownerEmail = book.addedBy?.email;
+    if (
+      typeof ownerEmail === "string" &&
+      ownerEmail.toLowerCase() === request.authUser.email.toLowerCase()
+    ) {
+      return response
+        .status(403)
+        .json({ message: "You cannot borrow your own book." });
     }
 
     const borrows = database.collection("borrows");
