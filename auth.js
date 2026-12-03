@@ -3,9 +3,9 @@ import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { MongoClient } from "mongodb";
 
-const mongoUri = process.env.MONGODB_URI;
-const secret = process.env.BETTER_AUTH_SECRET;
-const baseURL = process.env.BETTER_AUTH_URL;
+// const mongoUri = process.env.MONGODB_URI;
+// const secret = process.env.BETTER_AUTH_SECRET;
+// const baseURL = process.env.BETTER_AUTH_URL;
 
 if (!mongoUri) {
   throw new Error("Missing MONGODB_URI environment variable.");
