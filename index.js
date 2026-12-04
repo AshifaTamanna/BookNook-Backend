@@ -3,7 +3,7 @@ import cors from "cors";
 import express from "express";
 import { createRemoteJWKSet, errors as joseErrors, jwtVerify } from "jose";
 import { ObjectId } from "mongodb";
-import { database, mongoClient } from "./auth.js";
+import { database, mongoClient } from "./database.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 8000);
@@ -18,6 +18,8 @@ const JWKS = createRemoteJWKSet(new URL("/api/auth/jwks", authIssuer));
 const categories = new Set(["Fiction", "Science", "History", "Kids", "Others"]);
 const maxImageBytes = 5 * 1024 * 1024;
 const invalidTokenErrorCodes = new Set([
+  "ERR_JOSE_ALG_NOT_ALLOWED",
+  "ERR_JOSE_NOT_SUPPORTED",
   "ERR_JWS_INVALID",
   "ERR_JWS_SIGNATURE_VERIFICATION_FAILED",
   "ERR_JWT_CLAIM_VALIDATION_FAILED",
@@ -118,6 +120,13 @@ function validateBookFields(body = {}) {
 function validateAvailableCopies(value) {
   if (!Number.isSafeInteger(value) || value < 1) {
     throw httpError(400, "Enter a whole number of copies greater than zero.");
+  }
+  return value;
+}
+
+function validateAdditionalCopies(value) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw httpError(400, "Enter zero or a whole number of copies to add.");
   }
   return value;
 }
@@ -266,13 +275,20 @@ app.patch("/books/:id", verifyToken, async (request, response, next) => {
     }
 
     const fields = validateBookFields(body);
+    const additionalCopies = validateAdditionalCopies(
+      body.additionalCopies ?? 0,
+    );
     const image =
       body.imageData === undefined
         ? existing.image
         : await uploadBookImage(body.imageData, body.imageType);
+    const update = { $set: { ...fields, image } };
+    if (additionalCopies > 0) {
+      update.$inc = { availableCopies: additionalCopies };
+    }
     await collection.updateOne(
       { _id, "addedBy.email": request.authUser.email },
-      { $set: { ...fields, image } },
+      update,
     );
 
     const updated = await collection.findOne({ _id });
