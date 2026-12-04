@@ -1,16 +1,30 @@
 import "dotenv/config";
 import cors from "cors";
 import express from "express";
-import { fromNodeHeaders } from "better-auth/node";
+import { createRemoteJWKSet, errors as joseErrors, jwtVerify } from "jose";
 import { ObjectId } from "mongodb";
-import { auth, database, mongoClient } from "./auth.js";
+import { database, mongoClient } from "./auth.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 8000);
 const frontendOrigin =
   process.env.FRONTEND_URL ?? process.env.BETTER_AUTH_URL ?? "http://localhost:3000";
+const authIssuerUrl = process.env.CLIENT_URL ?? process.env.BETTER_AUTH_URL;
+if (!authIssuerUrl) {
+  throw new Error("Missing CLIENT_URL or BETTER_AUTH_URL environment variable.");
+}
+const authIssuer = new URL(authIssuerUrl).origin;
+const JWKS = createRemoteJWKSet(new URL("/api/auth/jwks", authIssuer));
 const categories = new Set(["Fiction", "Science", "History", "Kids", "Others"]);
 const maxImageBytes = 5 * 1024 * 1024;
+const invalidTokenErrorCodes = new Set([
+  "ERR_JWS_INVALID",
+  "ERR_JWS_SIGNATURE_VERIFICATION_FAILED",
+  "ERR_JWT_CLAIM_VALIDATION_FAILED",
+  "ERR_JWT_EXPIRED",
+  "ERR_JWT_INVALID",
+  "ERR_JWKS_NO_MATCHING_KEY",
+]);
 
 app.use(cors({ origin: frontendOrigin, credentials: true }));
 app.use(express.json({ limit: "8mb" }));
@@ -40,29 +54,47 @@ function parseId(id) {
   return new ObjectId(id);
 }
 
-async function getSessionUser(request) {
-  const session = await auth.api.getSession({
-    headers: fromNodeHeaders(request.headers),
-  });
-  return session?.user ?? null;
-}
+async function verifyToken(request, response, next) {
+  const [scheme, token, extra] = request.headers.authorization?.trim().split(/\s+/) ?? [];
+  if (scheme?.toLowerCase() !== "bearer" || !token || extra) {
+    return response.status(401).json({ message: "Please sign in first." });
+  }
 
-async function requireAuth(request, response, next) {
   try {
-    const user = await getSessionUser(request);
-    if (!user) {
+    const { payload } = await jwtVerify(token, JWKS, {
+      issuer: authIssuer,
+      audience: authIssuer,
+    });
+    if (
+      typeof payload.sub !== "string" ||
+      typeof payload.name !== "string" ||
+      typeof payload.email !== "string"
+    ) {
       return response.status(401).json({ message: "Please sign in first." });
     }
 
     request.authUser = {
-      id: user.id,
-      name: user.name,
-      email: user.email,
+      id: payload.sub,
+      name: payload.name,
+      email: payload.email,
     };
     return next();
   } catch (error) {
+    if (
+      error instanceof joseErrors.JOSEError &&
+      invalidTokenErrorCodes.has(error.code)
+    ) {
+      return response.status(401).json({ message: "Please sign in first." });
+    }
     return next(error);
   }
+}
+
+function optionalAuth(request, response, next) {
+  if (request.query.mine === "true" || request.headers.authorization) {
+    return verifyToken(request, response, next);
+  }
+  return next();
 }
 
 function validateBookFields(body = {}) {
@@ -122,15 +154,14 @@ async function uploadBookImage(imageData, imageType) {
   return result.data.display_url;
 }
 
-app.get("/books", async (request, response, next) => {
+app.get("/books", optionalAuth, async (request, response, next) => {
   try {
     let filter = {};
     if (request.query.mine === "true") {
-      const user = await getSessionUser(request);
-      if (!user) {
+      if (!request.authUser) {
         return response.status(401).json({ message: "Please sign in first." });
       }
-      filter = { "addedBy.email": user.email };
+      filter = { "addedBy.email": request.authUser.email };
     }
 
     const books = await database
@@ -144,7 +175,7 @@ app.get("/books", async (request, response, next) => {
   }
 });
 
-app.get("/books/:id", requireAuth, async (request, response, next) => {
+app.get("/books/:id", verifyToken, async (request, response, next) => {
   try {
     const book = await database
       .collection("books")
@@ -170,7 +201,7 @@ app.get("/books/:id", requireAuth, async (request, response, next) => {
   }
 });
 
-app.post("/profile/image", requireAuth, async (request, response, next) => {
+app.post("/profile/image", verifyToken, async (request, response, next) => {
   try {
     const image = await uploadBookImage(
       request.body?.imageData,
@@ -182,7 +213,7 @@ app.post("/profile/image", requireAuth, async (request, response, next) => {
   }
 });
 
-app.post("/books", requireAuth, async (request, response, next) => {
+app.post("/books", verifyToken, async (request, response, next) => {
   try {
     const body = request.body ?? {};
     const fields = validateBookFields(body);
@@ -208,7 +239,7 @@ app.post("/books", requireAuth, async (request, response, next) => {
   }
 });
 
-app.patch("/books/:id", requireAuth, async (request, response, next) => {
+app.patch("/books/:id", verifyToken, async (request, response, next) => {
   try {
     const _id = parseId(request.params.id);
     const body = request.body ?? {};
@@ -238,7 +269,7 @@ app.patch("/books/:id", requireAuth, async (request, response, next) => {
   }
 });
 
-app.delete("/books/:id", requireAuth, async (request, response, next) => {
+app.delete("/books/:id", verifyToken, async (request, response, next) => {
   try {
     const result = await database.collection("books").deleteOne({
       _id: parseId(request.params.id),
@@ -253,7 +284,7 @@ app.delete("/books/:id", requireAuth, async (request, response, next) => {
   }
 });
 
-app.post("/borrows", requireAuth, async (request, response, next) => {
+app.post("/borrows", verifyToken, async (request, response, next) => {
   try {
     const bookId = parseId(request.body?.bookId);
     const book = await database.collection("books").findOne({ _id: bookId });
@@ -299,7 +330,7 @@ app.post("/borrows", requireAuth, async (request, response, next) => {
   }
 });
 
-app.get("/borrows", requireAuth, async (request, response, next) => {
+app.get("/borrows", verifyToken, async (request, response, next) => {
   try {
     const borrows = await database
       .collection("borrows")
@@ -312,7 +343,7 @@ app.get("/borrows", requireAuth, async (request, response, next) => {
   }
 });
 
-app.delete("/borrows/:id", requireAuth, async (request, response, next) => {
+app.delete("/borrows/:id", verifyToken, async (request, response, next) => {
   try {
     const result = await database.collection("borrows").deleteOne({
       _id: parseId(request.params.id),
