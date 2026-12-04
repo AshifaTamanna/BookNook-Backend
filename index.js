@@ -36,7 +36,11 @@ function httpError(status, message) {
 }
 
 function serializeBook(book) {
-  return { ...book, _id: book._id.toString() };
+  return {
+    ...book,
+    _id: book._id.toString(),
+    availableCopies: book.availableCopies ?? 1,
+  };
 }
 
 function serializeBorrow(borrow) {
@@ -109,6 +113,13 @@ function validateBookFields(body = {}) {
   }
 
   return { title, author, category, description };
+}
+
+function validateAvailableCopies(value) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw httpError(400, "Enter a whole number of copies greater than zero.");
+  }
+  return value;
 }
 
 async function uploadBookImage(imageData, imageType) {
@@ -217,12 +228,14 @@ app.post("/books", verifyToken, async (request, response, next) => {
   try {
     const body = request.body ?? {};
     const fields = validateBookFields(body);
+    const availableCopies = validateAvailableCopies(body.availableCopies ?? 1);
     const image = await uploadBookImage(
       body.imageData,
       body.imageType,
     );
     const book = {
       ...fields,
+      availableCopies,
       image,
       addedBy: {
         name: request.authUser.name,
@@ -302,12 +315,22 @@ app.post("/borrows", verifyToken, async (request, response, next) => {
     }
 
     const borrows = database.collection("borrows");
+    const userEmail = request.authUser.email.toLowerCase();
     const existingBorrow = await borrows.findOne({
       bookId,
-      userEmail: request.authUser.email,
+      userEmail,
     });
     if (existingBorrow) {
       return response.status(409).json({ message: "You already borrowed this book." });
+    }
+
+    const books = database.collection("books");
+    const stockUpdate = await books.updateOne(
+      { _id: bookId, availableCopies: { $gt: 0 } },
+      { $inc: { availableCopies: -1 } },
+    );
+    if (stockUpdate.modifiedCount === 0) {
+      return response.status(409).json({ message: "This book is not available." });
     }
 
     const borrowedAt = new Date();
@@ -317,11 +340,22 @@ app.post("/borrows", verifyToken, async (request, response, next) => {
       bookId,
       bookTitle: book.title,
       bookImage: book.image,
-      userEmail: request.authUser.email,
+      userEmail,
       borrowedAt,
       returnDate,
     };
-    const result = await borrows.insertOne(borrow);
+    let result;
+    try {
+      result = await borrows.insertOne(borrow);
+    } catch (error) {
+      await books.updateOne({ _id: bookId }, { $inc: { availableCopies: 1 } });
+      if (error?.code === 11000) {
+        return response
+          .status(409)
+          .json({ message: "You already borrowed this book." });
+      }
+      return next(error);
+    }
     return response.status(201).json(
       serializeBorrow({ ...borrow, _id: result.insertedId }),
     );
@@ -334,7 +368,7 @@ app.get("/borrows", verifyToken, async (request, response, next) => {
   try {
     const borrows = await database
       .collection("borrows")
-      .find({ userEmail: request.authUser.email })
+      .find({ userEmail: request.authUser.email.toLowerCase() })
       .sort({ borrowedAt: -1 })
       .toArray();
     return response.json(borrows.map(serializeBorrow));
@@ -345,12 +379,33 @@ app.get("/borrows", verifyToken, async (request, response, next) => {
 
 app.delete("/borrows/:id", verifyToken, async (request, response, next) => {
   try {
-    const result = await database.collection("borrows").deleteOne({
+    const borrows = database.collection("borrows");
+    const borrowFilter = {
       _id: parseId(request.params.id),
-      userEmail: request.authUser.email,
-    });
+      userEmail: request.authUser.email.toLowerCase(),
+    };
+    const borrow = await borrows.findOne(borrowFilter);
+    if (!borrow) {
+      return response.status(404).json({ message: "Borrow record not found." });
+    }
+
+    const result = await borrows.deleteOne(borrowFilter);
     if (result.deletedCount === 0) {
       return response.status(404).json({ message: "Borrow record not found." });
+    }
+
+    try {
+      await database
+        .collection("books")
+        .updateOne({ _id: borrow.bookId }, { $inc: { availableCopies: 1 } });
+    } catch (error) {
+      try {
+        await borrows.insertOne(borrow);
+      } catch (restoreError) {
+        console.error("Could not restore the borrow record after return failed:", restoreError);
+        return next(restoreError);
+      }
+      return next(error);
     }
     return response.status(200).json({ message: "Book returned." });
   } catch (error) {
@@ -375,7 +430,15 @@ app.use((error, request, response, next) => {
 async function startServer() {
   await mongoClient.connect();
   await database.collection("books").createIndex({ "addedBy.email": 1 });
+  await database.collection("books").updateMany(
+    { availableCopies: { $exists: false } },
+    { $set: { availableCopies: 1 } },
+  );
   await database.collection("borrows").createIndex({ userEmail: 1 });
+  await database.collection("borrows").createIndex(
+    { bookId: 1, userEmail: 1 },
+    { unique: true },
+  );
   app.listen(port, () => {
     console.log(`BookNook API listening on port ${port}`);
   });
