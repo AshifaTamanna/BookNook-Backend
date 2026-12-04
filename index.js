@@ -3,20 +3,19 @@ import cors from "cors";
 import express from "express";
 import { createRemoteJWKSet, errors as joseErrors, jwtVerify } from "jose";
 import { ObjectId } from "mongodb";
-import { database, mongoClient } from "./database.js";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { connectDatabase } from "./database.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 8000);
 const frontendOrigin =
   process.env.FRONTEND_URL ?? process.env.BETTER_AUTH_URL ?? "http://localhost:3000";
-const authIssuerUrl = process.env.CLIENT_URL ?? process.env.BETTER_AUTH_URL;
-if (!authIssuerUrl) {
-  throw new Error("Missing CLIENT_URL or BETTER_AUTH_URL environment variable.");
-}
-const authIssuer = new URL(authIssuerUrl).origin;
-const JWKS = createRemoteJWKSet(new URL("/api/auth/jwks", authIssuer));
+let JWKS;
 const categories = new Set(["Fiction", "Science", "History", "Kids", "Others"]);
 const maxImageBytes = 5 * 1024 * 1024;
+let database;
+let databaseInitialization;
 const invalidTokenErrorCodes = new Set([
   "ERR_JOSE_ALG_NOT_ALLOWED",
   "ERR_JOSE_NOT_SUPPORTED",
@@ -30,6 +29,64 @@ const invalidTokenErrorCodes = new Set([
 
 app.use(cors({ origin: frontendOrigin, credentials: true }));
 app.use(express.json({ limit: "8mb" }));
+
+app.get("/", (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: "BookNook API is running!",
+  });
+});
+
+function getAuthConfiguration() {
+  const authIssuerUrl = process.env.CLIENT_URL ?? process.env.BETTER_AUTH_URL;
+  if (!authIssuerUrl) {
+    throw new Error("Missing CLIENT_URL or BETTER_AUTH_URL environment variable.");
+  }
+
+  let issuer;
+  try {
+    const issuerUrl = new URL(authIssuerUrl);
+    if (!["http:", "https:"].includes(issuerUrl.protocol)) {
+      throw new Error("Unsupported issuer protocol.");
+    }
+    issuer = issuerUrl.origin;
+  } catch {
+    throw new Error("CLIENT_URL or BETTER_AUTH_URL must be a valid HTTP(S) URL.");
+  }
+
+  JWKS ??= createRemoteJWKSet(new URL("/api/auth/jwks", issuer));
+  return { issuer, JWKS };
+}
+
+async function initializeDatabase(request, response, next) {
+  try {
+    if (!databaseInitialization) {
+      databaseInitialization = (async () => {
+        const connectedDatabase = await connectDatabase();
+        await connectedDatabase.collection("books").createIndex({ "addedBy.email": 1 });
+        await connectedDatabase.collection("books").updateMany(
+          { availableCopies: { $exists: false } },
+          { $set: { availableCopies: 1 } },
+        );
+        await connectedDatabase.collection("borrows").createIndex({ userEmail: 1 });
+        await connectedDatabase.collection("borrows").createIndex(
+          { bookId: 1, userEmail: 1 },
+          { unique: true },
+        );
+        database = connectedDatabase;
+      })().catch((error) => {
+        databaseInitialization = undefined;
+        throw error;
+      });
+    }
+    await databaseInitialization;
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+}
+
+app.use(["/books", "/borrows", "/profile"], initializeDatabase);
 
 function httpError(status, message) {
   const error = new Error(message);
@@ -67,9 +124,10 @@ async function verifyToken(request, response, next) {
   }
 
   try {
+    const { issuer, JWKS } = getAuthConfiguration();
     const { payload } = await jwtVerify(token, JWKS, {
-      issuer: authIssuer,
-      audience: authIssuer,
+      issuer,
+      audience: issuer,
     });
     if (
       typeof payload.sub !== "string" ||
@@ -443,24 +501,13 @@ app.use((error, request, response, next) => {
   });
 });
 
-async function startServer() {
-  await mongoClient.connect();
-  await database.collection("books").createIndex({ "addedBy.email": 1 });
-  await database.collection("books").updateMany(
-    { availableCopies: { $exists: false } },
-    { $set: { availableCopies: 1 } },
-  );
-  await database.collection("borrows").createIndex({ userEmail: 1 });
-  await database.collection("borrows").createIndex(
-    { bookId: 1, userEmail: 1 },
-    { unique: true },
-  );
+const isDirectExecution =
+  process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution && process.env.VERCEL !== "1") {
   app.listen(port, () => {
     console.log(`BookNook API listening on port ${port}`);
   });
 }
 
-startServer().catch((error) => {
-  console.error("Could not start BookNook API:", error.message);
-  process.exitCode = 1;
-});
+export default app;

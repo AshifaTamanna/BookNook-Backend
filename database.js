@@ -1,11 +1,29 @@
 import "dotenv/config";
 import { MongoClient } from "mongodb";
 
-const mongoUri = process.env.MONGODB_URI;
+let mongoClient;
+let databasePromise;
 
-if (!mongoUri) {
-  throw new Error("Missing MONGODB_URI environment variable.");
+export function connectDatabase() {
+  const mongoUri = process.env.MONGODB_URI;
+  if (!mongoUri) {
+    return Promise.reject(new Error("Missing MONGODB_URI environment variable."));
+  }
+
+  if (!mongoClient) {
+    mongoClient = new MongoClient(mongoUri);
+  }
+
+  if (!databasePromise) {
+    databasePromise = mongoClient
+      .connect()
+      .then(() => mongoClient.db("booknok"))
+      .catch((error) => {
+        databasePromise = undefined;
+        mongoClient = undefined;
+        throw error;
+      });
+  }
+
+  return databasePromise;
 }
-
-export const mongoClient = new MongoClient(mongoUri);
-export const database = mongoClient.db("booknok");
